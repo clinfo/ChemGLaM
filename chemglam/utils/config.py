@@ -47,6 +47,9 @@ class Config:
 
     # config.param1 とかで取得できるようにする
     def __getattr__(self, key):
+        # Allow pickle special methods to work properly
+        if key.startswith('__') and key.endswith('__'):
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{key}'")
         return self.__dict__[key]
 
     # 'key' in config で存在確認できるようにする

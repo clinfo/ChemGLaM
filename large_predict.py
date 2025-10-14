@@ -1,7 +1,7 @@
-# Fine-tuning ChemGLaM 
+# Fine-tuning ChemGLaM
 import argparse
 import json
-import pandas as pd 
+import pandas as pd
 import torch
 import lightning as L
 from torch.nn import functional as F
@@ -13,6 +13,8 @@ from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping
 from lightning import seed_everything
 import gc
 import os
+import torch.multiprocessing as mp
+from typing import List
 
 from chemglam.model.chemglam import ChemGLaM
 from chemglam.data.datamodule import DTIDataModule
@@ -22,7 +24,7 @@ import torch
 torch.set_float32_matmul_precision('medium')
 
 
-def predict(config, model=None):
+def predict(config, model=None, gpu_id=None):
     print(config)
     seed_everything(config.seed, workers=True)
 
@@ -32,15 +34,19 @@ def predict(config, model=None):
 
     if model is None:
         model = ChemGLaM.load_from_checkpoint(config.checkpoint_path, config=config)
-    
+
+    # Set specific GPU if provided
+    if gpu_id is not None:
+        torch.cuda.set_device(gpu_id)
+
     datamodule = DTIDataModule(config)
-    
+
     trainer = L.Trainer(
         enable_progress_bar=True,
         accelerator="gpu",
         gradient_clip_val=None,
         default_root_dir=f"./logs/{config.experiment_name}",
-        devices=1,
+        devices=1,  # Always use 1 device since CUDA_VISIBLE_DEVICES controls which GPU
         )
     
     datamodule.prepare_data()
@@ -99,36 +105,139 @@ def predict(config, model=None):
     gc.collect()
 
 
+def process_gpu_worker(gpu_id: int, task_queue: mp.Queue, config_path: str, split_id: str):
+    """Worker process that pulls proteins from queue and processes them on a specific GPU"""
+    # Set the GPU for this process
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    torch.cuda.set_device(0)  # After setting CUDA_VISIBLE_DEVICES, use device 0
+
+    # Load config and model for this GPU
+    base_config = Config(config_path)
+    print(f"GPU {gpu_id}: Loading model from {base_config.checkpoint_path}")
+    model = ChemGLaM.load_from_checkpoint(base_config.checkpoint_path, config=base_config)
+    model.eval()
+    model = model.to('cuda:0')  # Use device 0 after CUDA_VISIBLE_DEVICES is set
+    print(f"GPU {gpu_id}: Model loaded successfully, ready to process proteins")
+
+    processed_count = 0
+    while True:
+        try:
+            # Get next protein from queue (timeout after 1 second)
+            uniprot_id = task_queue.get(timeout=1)
+            if uniprot_id is None:  # Poison pill to stop worker
+                break
+
+            config = Config(config_path)
+            config.experiment_name = f"{config.experiment_name}/split_{split_id}/{uniprot_id}"
+            config.dataset_csv_path = f"local_data/large_cpi/split_{split_id}/{uniprot_id}.csv"
+            config.cache_dir = f"{config.cache_dir}/split_{split_id}/{uniprot_id}"
+
+            print(f"GPU {gpu_id}: Processing {uniprot_id} (#{processed_count + 1})")
+            predict(config, model, 0)  # Use device 0 after CUDA_VISIBLE_DEVICES is set
+            processed_count += 1
+
+            del config
+            torch.cuda.empty_cache()
+            gc.collect()
+
+        except Exception as e:
+            if "Empty" not in str(e):  # Ignore queue.Empty exceptions
+                print(f"GPU {gpu_id}: Error processing protein - {e}")
+            break
+
+    del model
+    torch.cuda.empty_cache()
+    gc.collect()
+    print(f"GPU {gpu_id}: Finished processing {processed_count} proteins")
+
+
 def main():
     args = argparse.ArgumentParser()
     args.add_argument("-c", "--config", type=str, default="./config/config_demo.json")
     args.add_argument("-i", "--split_id", type=str, default=0)
+    args.add_argument("-n", "--num_gpus", type=int, default=None,
+                      help="Number of GPUs to use (default: all available)")
     args = args.parse_args()
 
     with open(f"local_data/large_cpi/split_{args.split_id}/protein_entry.txt", "r") as f:
         uniprot_ids = f.read().splitlines()
 
-    # Load model once outside the loop
-    base_config = Config(args.config)
-    print(f"Loading model from {base_config.checkpoint_path}")
-    model = ChemGLaM.load_from_checkpoint(base_config.checkpoint_path, config=base_config)
-    model.eval()
-    print(f"Model loaded successfully")
+    # Determine number of GPUs to use
+    num_gpus = args.num_gpus if args.num_gpus is not None else torch.cuda.device_count()
+    num_gpus = min(num_gpus, torch.cuda.device_count())
 
-    for uniprot_id in uniprot_ids:
-        config = Config(args.config)
-        config.experiment_name = f"{config.experiment_name}/split_{args.split_id}/{uniprot_id}"
-        config.dataset_csv_path = f"local_data/large_cpi/split_{args.split_id}/{uniprot_id}.csv"
-        config.cache_dir = f"{config.cache_dir}/split_{args.split_id}/{uniprot_id}"
-        predict(config, model)
+    if num_gpus <= 1:
+        # Fall back to single GPU processing
+        print("Using single GPU mode")
+        base_config = Config(args.config)
+        print(f"Loading model from {base_config.checkpoint_path}")
+        model = ChemGLaM.load_from_checkpoint(base_config.checkpoint_path, config=base_config)
+        model.eval()
+        print(f"Model loaded successfully")
 
-        del config
+        for uniprot_id in uniprot_ids:
+            config = Config(args.config)
+            config.experiment_name = f"{config.experiment_name}/split_{args.split_id}/{uniprot_id}"
+            config.dataset_csv_path = f"local_data/large_cpi/split_{args.split_id}/{uniprot_id}.csv"
+            config.cache_dir = f"{config.cache_dir}/split_{args.split_id}/{uniprot_id}"
+            predict(config, model)
+
+            del config
+            torch.cuda.empty_cache()
+            gc.collect()
+
+        del model
         torch.cuda.empty_cache()
         gc.collect()
+    else:
+        # Multi-GPU processing with dynamic task distribution
+        print(f"Using {num_gpus} GPUs for parallel processing")
+        print(f"Total proteins to process: {len(uniprot_ids)}")
 
-    del model
-    torch.cuda.empty_cache()
-    gc.collect()
+        # Filter out already processed proteins
+        base_config = Config(args.config)
+        unprocessed_ids = []
+        for uniprot_id in uniprot_ids:
+            pred_path = f"./logs/{base_config.experiment_name}/split_{args.split_id}/{uniprot_id}/prediction.csv"
+            if not os.path.exists(pred_path):
+                unprocessed_ids.append(uniprot_id)
+
+        if len(unprocessed_ids) == 0:
+            print("All proteins already processed!")
+            return
+
+        print(f"Proteins remaining to process: {len(unprocessed_ids)}")
+        print(f"Each GPU will process proteins dynamically from the queue")
+
+        # Use spawn method for multiprocessing (recommended for CUDA)
+        try:
+            mp.set_start_method('spawn', force=True)
+        except RuntimeError:
+            pass  # Already set
+
+        # Create a queue and add all proteins to it
+        task_queue = mp.Queue()
+        for uniprot_id in unprocessed_ids:
+            task_queue.put(uniprot_id)
+
+        # Add poison pills to stop workers (one per GPU)
+        for _ in range(num_gpus):
+            task_queue.put(None)
+
+        # Create worker processes for each GPU
+        processes = []
+        for gpu_id in range(num_gpus):
+            p = mp.Process(target=process_gpu_worker,
+                          args=(gpu_id, task_queue, args.config, args.split_id))
+            p.start()
+            processes.append(p)
+
+        # Wait for all processes to complete
+        for p in processes:
+            p.join()
+
+        print("All GPUs finished processing")
+
 
 if __name__ == "__main__":
     main()
