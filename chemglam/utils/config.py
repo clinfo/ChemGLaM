@@ -3,6 +3,7 @@ import json
 class Config:
 
     DEFAULT_CONFIG = {
+        "wandb_project": "ChemGLaM",
         "experiment_name": "demo",
         "cache_dir": "demo",
         "learning_rate": 0.001,
