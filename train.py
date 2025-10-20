@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader
 from datetime import timedelta
 from lightning.pytorch.strategies import DDPStrategy
 from lightning.pytorch.loggers import WandbLogger
-from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping
+from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning import seed_everything
 
 from chemglam.model.chemglam import ChemGLaM
@@ -32,7 +32,17 @@ def main():
     model = ChemGLaM(config)
     datamodule = DTIDataModule(config)
 
-    checkpoint_callback = ModelCheckpoint(
+    # Save all checkpoints with epoch number
+    # checkpoint_callback = ModelCheckpoint(
+    #     dirpath=f"./logs/{config.experiment_name}/checkpoints",
+    #     filename="epoch_{epoch:02d}",
+    #     save_top_k=-1,  # -1 = save all epochs
+    #     every_n_epochs=1,  # save every epoch
+    #     enable_version_counter=False,
+    # )
+
+    # Also save the best model separately
+    best_checkpoint_callback = ModelCheckpoint(
         monitor="avg_val_loss",
         mode="min",
         save_top_k=1,
@@ -43,6 +53,11 @@ def main():
 
     wandb_logger = WandbLogger(project="ChemGLaM", name=config.experiment_name)
 
+    # Use validation metrics for model selection
+    # For final test evaluation, run predict.py after training
+    # callbacks = [checkpoint_callback, best_checkpoint_callback]
+    callbacks = [best_checkpoint_callback]
+
     trainer = L.Trainer(
         max_epochs=config.num_epochs,
         enable_progress_bar=True,
@@ -50,12 +65,12 @@ def main():
         gradient_clip_val=None,
         default_root_dir=f"./logs/{config.experiment_name}",
         devices=config.num_gpus,
-        callbacks=[checkpoint_callback],
+        callbacks=callbacks,
         logger=wandb_logger,
         num_sanity_val_steps=0,
     )
 
     trainer.fit(model, datamodule, ckpt_path=config.checkpoint_path,)
-    
+
 if __name__ == "__main__":
     main()
