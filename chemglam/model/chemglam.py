@@ -49,7 +49,17 @@ class ChemGLaM(L.LightningModule):
         
         self.smi_tokenizer = AutoTokenizer.from_pretrained(
             "ibm/MoLFormer-XL-both-10pct", trust_remote_code=True)
-        
+
+        # Ablation: optionally freeze MoLFormer (drug encoder) weights.
+        # When True, MoLFormer is kept in eval mode (dropout off) and excluded
+        # from the optimizer so its parameters never receive updates.
+        self.freeze_molformer = config.freeze_molformer
+        if self.freeze_molformer:
+            self.drug_encoder.eval()
+            for param in self.drug_encoder.parameters():
+                param.requires_grad = False
+            print("MoLFormer is frozen (requires_grad=False, eval mode).")
+
         if config.featurization_type == "embedding":
             self.target_encoder = None
         else:       
@@ -128,6 +138,14 @@ class ChemGLaM(L.LightningModule):
                 module.requires_grad = True
         lora_model = get_peft_model(model, lora_config)
         return lora_model
+
+    def train(self, mode: bool = True):
+        # Lightning flips the whole module to train() at fit time. Keep the
+        # frozen MoLFormer in eval mode so its dropout stays disabled.
+        super().train(mode)
+        if getattr(self, "freeze_molformer", False):
+            self.drug_encoder.eval()
+        return self
 
     def forward(self, batch):
         drug_ids = batch["drug_ids"]
@@ -273,7 +291,18 @@ class ChemGLaM(L.LightningModule):
         self.test_outputs.clear()
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self.parameters(), lr=self.learning_rate)
+        # Only pass parameters that require gradients to the optimizer. This
+        # ensures frozen modules (e.g. MoLFormer when freeze_molformer=True) are
+        # never touched by AdamW (weight decay / momentum included).
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
+        num_trainable = sum(p.numel() for p in trainable_params)
+        num_total = sum(p.numel() for p in self.parameters())
+        print(
+            f"Trainable params: {num_trainable:,} / {num_total:,} "
+            f"({100.0 * num_trainable / max(num_total, 1):.2f}%) | "
+            f"freeze_molformer={getattr(self, 'freeze_molformer', False)}"
+        )
+        optimizer = torch.optim.AdamW(trainable_params, lr=self.learning_rate)
         return optimizer
     
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
