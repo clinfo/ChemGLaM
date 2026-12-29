@@ -4,6 +4,8 @@ from transformers import AutoModel, AutoTokenizer, AutoConfig
 from peft import get_peft_model, LoraConfig, TaskType
 from sklearn.metrics import roc_auc_score, precision_recall_curve, auc
 import torch.nn.functional as F
+import pandas as pd
+import os
 
 from chemglam.utils.config import Config
 from chemglam.model.cross_attention import CrossAttention
@@ -47,7 +49,17 @@ class ChemGLaM(L.LightningModule):
         
         self.smi_tokenizer = AutoTokenizer.from_pretrained(
             "ibm/MoLFormer-XL-both-10pct", trust_remote_code=True)
-        
+
+        # Ablation: optionally freeze MoLFormer (drug encoder) weights.
+        # When True, MoLFormer is kept in eval mode (dropout off) and excluded
+        # from the optimizer so its parameters never receive updates.
+        self.freeze_molformer = config.freeze_molformer
+        if self.freeze_molformer:
+            self.drug_encoder.eval()
+            for param in self.drug_encoder.parameters():
+                param.requires_grad = False
+            print("MoLFormer is frozen (requires_grad=False, eval mode).")
+
         if config.featurization_type == "embedding":
             self.target_encoder = None
         else:       
@@ -127,6 +139,14 @@ class ChemGLaM(L.LightningModule):
         lora_model = get_peft_model(model, lora_config)
         return lora_model
 
+    def train(self, mode: bool = True):
+        # Lightning flips the whole module to train() at fit time. Keep the
+        # frozen MoLFormer in eval mode so its dropout stays disabled.
+        super().train(mode)
+        if getattr(self, "freeze_molformer", False):
+            self.drug_encoder.eval()
+        return self
+
     def forward(self, batch):
         drug_ids = batch["drug_ids"]
         drug_mask = batch["drug_mask"]
@@ -176,9 +196,9 @@ class ChemGLaM(L.LightningModule):
     def on_validation_epoch_end(self):
         avg_loss = torch.stack([x['val_loss'] for x in self.validation_outputs]).mean()
         self.log('avg_val_loss', avg_loss, sync_dist=True, prog_bar=True)
-        
+
         preds = torch.cat([x['preds'] for x in self.validation_outputs])
-        
+
         if self.config.task_type == "classification" and not self.config.evidential:
             if self.config.num_classes == 1:
                 preds = torch.sigmoid(preds)
@@ -187,25 +207,44 @@ class ChemGLaM(L.LightningModule):
         if self.config.task_type == "classification" and self.config.evidential:
             evidence = F.softplus(preds)
             alpha = evidence + 1
-            
+
             uncertainty = (2 / torch.sum(alpha, dim=1, keepdim=True))
             preds = alpha / torch.sum(alpha, dim=1, keepdim=True)
             preds = preds[:, 1].unsqueeze(1)
-            
+
         targets = torch.cat([x['targets'] for x in self.validation_outputs])
         if self.config.task_type == "classification" and self.config.evidential:
             targets = targets[:, 1].unsqueeze(1)
-        
+
+        # Save validation results to CSV
+        results = {
+            'epoch': self.current_epoch,
+            'avg_val_loss': avg_loss.item(),
+        }
+
         if self.config.task_type == "classification":
             roc_auc = roc_auc_score(targets.cpu().numpy(), preds.cpu().numpy())
             precision, recall, _ = precision_recall_curve(targets.cpu().numpy(), preds.cpu().numpy())
             pr_auc = auc(recall, precision)
             self.log('val_roc_auc', roc_auc, sync_dist=True, prog_bar=True)
             self.log('val_pr_auc', pr_auc, sync_dist=True, prog_bar=True)
+            results['val_roc_auc'] = roc_auc
+            results['val_pr_auc'] = pr_auc
         if self.config.task_type == "regression":
             rmse = torch.sqrt(torch.nn.functional.mse_loss(preds, targets))
             self.log('val_rmse', rmse, sync_dist=True, prog_bar=True)
-        
+            results['val_rmse'] = rmse.item()
+
+        # Save to CSV
+        csv_path = f"./logs/{self.config.experiment_name}/validation_results.csv"
+        os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+
+        df = pd.DataFrame([results])
+        if os.path.exists(csv_path):
+            df.to_csv(csv_path, mode='a', header=False, index=False)
+        else:
+            df.to_csv(csv_path, mode='w', header=True, index=False)
+
         self.validation_outputs.clear()
 
     def test_step(self, batch, batch_idx):
@@ -252,7 +291,18 @@ class ChemGLaM(L.LightningModule):
         self.test_outputs.clear()
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self.parameters(), lr=self.learning_rate)
+        # Only pass parameters that require gradients to the optimizer. This
+        # ensures frozen modules (e.g. MoLFormer when freeze_molformer=True) are
+        # never touched by AdamW (weight decay / momentum included).
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
+        num_trainable = sum(p.numel() for p in trainable_params)
+        num_total = sum(p.numel() for p in self.parameters())
+        print(
+            f"Trainable params: {num_trainable:,} / {num_total:,} "
+            f"({100.0 * num_trainable / max(num_total, 1):.2f}%) | "
+            f"freeze_molformer={getattr(self, 'freeze_molformer', False)}"
+        )
+        optimizer = torch.optim.AdamW(trainable_params, lr=self.learning_rate)
         return optimizer
     
     def predict_step(self, batch, batch_idx, dataloader_idx=0):

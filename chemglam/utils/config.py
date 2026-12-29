@@ -31,10 +31,11 @@ class Config:
         "evidential": False,
         "save_attention_weight": False,
         "deterministic_eval": False,
+        "freeze_molformer": False,
         }
 
     def __init__(self, json_file):
-        self.__dict__ = self.DEFAULT_CONFIG
+        self.__dict__ = self.DEFAULT_CONFIG.copy()
 
         json_loaded = json.load(open(json_file))
         for key, value in json_loaded.items():
