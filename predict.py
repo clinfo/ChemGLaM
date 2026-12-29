@@ -1,6 +1,7 @@
 # Fine-tuning ChemGLaM 
 import argparse
-import json
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import pandas as pd 
 import torch
 import lightning as L
@@ -57,19 +58,15 @@ def main():
 
     checkpoint['state_dict'] = state_dict
 
-    # Save converted checkpoint temporarily
-    temp_checkpoint_path = config.checkpoint_path.replace('.ckpt', '_converted.ckpt')
-    torch.save(checkpoint, temp_checkpoint_path)
-
-    model = ChemGLaM.load_from_checkpoint(temp_checkpoint_path, config=config)
+    # The input checkpoint may belong to a previous experiment. Keep it read-only.
+    log_dir = config.log_dir
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=log_dir) as tmp:
+        converted = Path(tmp) / "converted.ckpt"
+        torch.save(checkpoint, converted)
+        model = ChemGLaM.load_from_checkpoint(converted, config=config)
 
     datamodule = DTIDataModule(config)
-
-    # Set log directory based on wandb_project availability
-    if 'wandb_project' in config:
-        log_dir = f"./logs/{config.wandb_project}/{config.experiment_name}"
-    else:
-        log_dir = f"./logs/{config.experiment_name}"
 
     trainer = L.Trainer(
         enable_progress_bar=True,
@@ -113,7 +110,7 @@ def main():
         predictions = predictions[:, 1]
         
     if config.save_attention_weight:
-        torch.save(attention_weights, f"{log_dir}/attention_weights.pt")
+        torch.save(attention_weights, log_dir / "attention_weights.pt")
     
     df_pred = pd.DataFrame(predictions.cpu().numpy(), columns=["pred"])
     if config.task_type == "classification" and config.evidential:
@@ -121,7 +118,7 @@ def main():
     
     if config.target_columns is not None:
         df_pred[config.target_columns] = datamodule.dataset.df[config.target_columns].values
-    df_pred.to_csv(f"{log_dir}/prediction.csv", index=False)
+    df_pred.to_csv(log_dir / "prediction.csv", index=False)
 
 if __name__ == "__main__":
     main()

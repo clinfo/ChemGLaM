@@ -41,14 +41,8 @@ def main():
         # データモジュールを再作成
         datamodule = DTIDataModule(config)
 
-    # Get wandb project name from config, default to "ChemGLaM"
-    wandb_project = getattr(config, 'wandb_project', 'ChemGLaM')
-
-    # Log directory includes wandb project name only if explicitly specified
-    if 'wandb_project' in config:
-        log_dir = f"./logs/{wandb_project}/{config.experiment_name}"
-    else:
-        log_dir = f"./logs/{config.experiment_name}"
+    log_dir = config.log_dir
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     checkpoint_callback = ModelCheckpoint(
         monitor="avg_val_loss",
@@ -59,7 +53,9 @@ def main():
         enable_version_counter=False,
     )
 
-    wandb_logger = WandbLogger(project=wandb_project, name=config.experiment_name)
+    wandb_logger = WandbLogger(
+        project=config.wandb_project, name=config.experiment_name, save_dir=str(log_dir)
+    )
 
     # Multi-GPU strategy
     if config.num_gpus > 1:

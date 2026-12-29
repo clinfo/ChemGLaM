@@ -18,7 +18,7 @@ from typing import List
 
 from chemglam.model.chemglam import ChemGLaM
 from chemglam.data.datamodule import DTIDataModule
-from chemglam.utils.config import Config
+from chemglam.utils.config import Config, output_path
 
 import torch
 torch.set_float32_matmul_precision('medium')
@@ -28,9 +28,11 @@ def predict(config, model=None, gpu_id=None):
     print(config)
     seed_everything(config.seed, workers=True)
 
-    if os.path.exists(f"./logs/{config.experiment_name}/prediction.csv"):
+    log_dir = config.log_dir
+    if (log_dir / "prediction.csv").exists():
         print(f"Prediction already exists for {config.experiment_name}")
         return
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     if model is None:
         model = ChemGLaM.load_from_checkpoint(config.checkpoint_path, config=config)
@@ -45,7 +47,7 @@ def predict(config, model=None, gpu_id=None):
         enable_progress_bar=True,
         accelerator="gpu",
         gradient_clip_val=None,
-        default_root_dir=f"./logs/{config.experiment_name}",
+        default_root_dir=log_dir,
         devices=1,  # Always use 1 device since CUDA_VISIBLE_DEVICES controls which GPU
         )
     
@@ -84,7 +86,7 @@ def predict(config, model=None, gpu_id=None):
         predictions = predictions[:, 1]
         
     if config.save_attention_weight:
-        torch.save(attention_weights, f"./logs/{config.experiment_name}/attention_weights.pt")
+        torch.save(attention_weights, log_dir / "attention_weights.pt")
     
     df_pred = pd.DataFrame(predictions.cpu().numpy(), columns=["pred"])
     if config.task_type == "classification" and config.evidential:
@@ -92,7 +94,7 @@ def predict(config, model=None, gpu_id=None):
     
     if config.target_columns is not None:
         df_pred[config.target_columns] = datamodule.dataset.df[config.target_columns].values
-    df_pred.to_csv(f"./logs/{config.experiment_name}/prediction.csv", index=False)
+    df_pred.to_csv(log_dir / "prediction.csv", index=False)
     
     # Clean up references immediately in proper order
     del predictions, df_pred
@@ -120,13 +122,8 @@ def process_gpu_worker(gpu_id: int, task_queue: mp.Queue, config_path: str, spli
     print(f"GPU {gpu_id}: Model loaded successfully, ready to process proteins")
 
     processed_count = 0
-    while True:
+    for uniprot_id in iter(task_queue.get, None):
         try:
-            # Get next protein from queue (timeout after 1 second)
-            uniprot_id = task_queue.get(timeout=1)
-            if uniprot_id is None:  # Poison pill to stop worker
-                break
-
             config = Config(config_path)
             config.experiment_name = f"{config.experiment_name}/split_{split_id}/{uniprot_id}"
             config.dataset_csv_path = f"local_data/large_cpi/split_{split_id}/{uniprot_id}.csv"
@@ -140,10 +137,8 @@ def process_gpu_worker(gpu_id: int, task_queue: mp.Queue, config_path: str, spli
             torch.cuda.empty_cache()
             gc.collect()
 
-        except Exception as e:
-            if "Empty" not in str(e):  # Ignore queue.Empty exceptions
-                print(f"GPU {gpu_id}: Error processing protein - {e}")
-            break
+        except Exception as exc:
+            raise RuntimeError(f"GPU {gpu_id} failed on {uniprot_id}") from exc
 
     del model
     torch.cuda.empty_cache()
@@ -198,8 +193,10 @@ def main():
         base_config = Config(args.config)
         unprocessed_ids = []
         for uniprot_id in uniprot_ids:
-            pred_path = f"./logs/{base_config.experiment_name}/split_{args.split_id}/{uniprot_id}/prediction.csv"
-            if not os.path.exists(pred_path):
+            pred_path = output_path(
+                base_config.experiment_name, f"split_{args.split_id}", uniprot_id, "prediction.csv"
+            )
+            if not pred_path.exists():
                 unprocessed_ids.append(uniprot_id)
 
         if len(unprocessed_ids) == 0:
@@ -209,14 +206,9 @@ def main():
         print(f"Proteins remaining to process: {len(unprocessed_ids)}")
         print(f"Each GPU will process proteins dynamically from the queue")
 
-        # Use spawn method for multiprocessing (recommended for CUDA)
-        try:
-            mp.set_start_method('spawn', force=True)
-        except RuntimeError:
-            pass  # Already set
-
         # Create a queue and add all proteins to it
-        task_queue = mp.Queue()
+        ctx = mp.get_context("spawn")
+        task_queue = ctx.Queue()
         for uniprot_id in unprocessed_ids:
             task_queue.put(uniprot_id)
 
@@ -227,8 +219,8 @@ def main():
         # Create worker processes for each GPU
         processes = []
         for gpu_id in range(num_gpus):
-            p = mp.Process(target=process_gpu_worker,
-                          args=(gpu_id, task_queue, args.config, args.split_id))
+            p = ctx.Process(target=process_gpu_worker,
+                            args=(gpu_id, task_queue, args.config, args.split_id))
             p.start()
             processes.append(p)
 
@@ -236,6 +228,15 @@ def main():
         for p in processes:
             p.join()
 
+        failures = [(p.pid, p.exitcode) for p in processes if p.exitcode != 0]
+        if failures:
+            # With no consumers, the queue feeder could block on pending tasks.
+            task_queue.cancel_join_thread()
+            task_queue.close()
+            raise RuntimeError(f"GPU workers failed (pid, exitcode): {failures}")
+
+        task_queue.close()
+        task_queue.join_thread()
         print("All GPUs finished processing")
 
 

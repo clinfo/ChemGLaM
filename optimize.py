@@ -2,10 +2,12 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import torch
 import lightning as L
 import optuna
 from optuna.integration import PyTorchLightningPruningCallback
+from sqlalchemy.engine import make_url
 from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.strategies import DDPStrategy
@@ -14,9 +16,27 @@ from datetime import timedelta
 
 from chemglam.model.chemglam import ChemGLaM
 from chemglam.data.datamodule import DTIDataModule
-from chemglam.utils.config import Config
+from chemglam.utils.config import Config, output_path
 
 torch.set_float32_matmul_precision('medium')
+
+
+def study_storage(storage):
+    """Resolve local SQLite databases under the new Optuna output directory."""
+    if not storage:
+        return None
+    url = make_url(storage if "://" in storage else f"sqlite:///{storage}")
+    if url.get_backend_name() != "sqlite" or url.database in (None, "", ":memory:"):
+        return storage
+
+    root = output_path("optuna")
+    database = Path(url.database)
+    if not database.is_absolute() and not database.is_relative_to(root):
+        database = root / database
+    if not database.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"SQLite storage must be under {root}: {database}")
+    database.parent.mkdir(parents=True, exist_ok=True)
+    return str(url.set(database=str(database)))
 
 
 def objective(trial, base_config, args):
@@ -44,6 +64,8 @@ def objective(trial, base_config, args):
     # Experiment name with trial number
     config_dict["experiment_name"] = f"{base_config.experiment_name}/trial_{trial.number}"
     config_dict["cache_dir"] = base_config.cache_dir
+    trial_dir = base_config.optuna_dir / f"trial_{trial.number}"
+    trial_dir.mkdir(parents=True, exist_ok=True)
 
     # Print selected hyperparameters for this trial
     print("\n" + "="*60)
@@ -85,7 +107,7 @@ def objective(trial, base_config, args):
         monitor="avg_val_loss",
         mode="min",
         save_top_k=1,
-        dirpath=f"./logs/optuna/{config.experiment_name}",
+        dirpath=trial_dir,
         filename="best_checkpoint",
         enable_version_counter=False,
     )
@@ -105,6 +127,7 @@ def objective(trial, base_config, args):
         wandb_logger = WandbLogger(
             project=args.wandb_project,
             name=config.experiment_name,
+            save_dir=str(trial_dir),
             tags=["optuna", f"trial_{trial.number}"]
         )
         logger = wandb_logger
@@ -126,7 +149,7 @@ def objective(trial, base_config, args):
         enable_progress_bar=True,
         accelerator="gpu",
         gradient_clip_val=None,
-        default_root_dir=f"./logs/optuna/{config.experiment_name}",
+        default_root_dir=trial_dir,
         devices=config.num_gpus,
         strategy=strategy,
         callbacks=[checkpoint_callback, pruning_callback],
@@ -147,7 +170,7 @@ def objective(trial, base_config, args):
         # Checkpointが保存されたエポックのval_avg_aucを取得
         # validation_results.csvから読み込む
         import pandas as pd
-        csv_path = f"./logs/optuna/{config.experiment_name}/validation_results.csv"
+        csv_path = trial_dir / "validation_results.csv"
         if os.path.exists(csv_path):
             df = pd.read_csv(csv_path)
             # avg_val_lossが最小の行を取得
@@ -187,7 +210,7 @@ def objective(trial, base_config, args):
         return val_loss
 
 
-def update_best_results(trial, study, base_config, study_name):
+def update_best_results(trial, study, base_config):
     """Update best results after each trial if improved"""
     import shutil
 
@@ -202,13 +225,9 @@ def update_best_results(trial, study, base_config, study_name):
         print(f"[DEBUG] ValueError: {e} - no successful trials yet")
         return
 
-    # Use experiment_name consistently for all paths
-    base_dir = f"./logs/optuna/{base_config.experiment_name}"
-    trial_checkpoint = f"{base_dir}/trial_{trial.number}/best_checkpoint.ckpt"
-
-    # Use same directory for best results (experiment_name, not study_name)
-    output_dir = base_dir
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = base_config.optuna_dir
+    trial_checkpoint = output_dir / f"trial_{trial.number}" / "best_checkpoint.ckpt"
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\nChecking trial {trial.number}...")
     print(f"  Looking for checkpoint: {trial_checkpoint}")
@@ -229,11 +248,11 @@ def update_best_results(trial, study, base_config, study_name):
         best_config = base_config.to_dict().copy()
         best_config.update(study.best_params)
 
-        output_path = os.path.join(output_dir, "best_config.json")
-        with open(output_path, "w") as f:
+        best_config_path = output_dir / "best_config.json"
+        with open(best_config_path, "w") as f:
             json.dump(best_config, f, indent=4)
 
-        print(f"  ✓ Updated best config: {output_path}")
+        print(f"  ✓ Updated best config: {best_config_path}")
 
         # Copy best checkpoint to output directory
         if os.path.exists(trial_checkpoint):
@@ -263,7 +282,7 @@ def main():
     parser.add_argument("-s", "--study_name", type=str, default="chemglam_optimization",
                        help="Name of the Optuna study")
     parser.add_argument("--storage", type=str, default=None,
-                       help="Optuna storage URL (e.g., sqlite:///optuna.db). If relative path, saved in logs/optuna/")
+                       help="Optuna storage URL. Local SQLite files go under logs/hyperparameter/optuna/")
     parser.add_argument("--use_wandb", action="store_true",
                        help="Use Weights & Biases for logging")
     parser.add_argument("--wandb_project", type=str, default="ChemGLaM-Optimization",
@@ -283,20 +302,7 @@ def main():
     # Load base config
     base_config = Config(args.config)
 
-    # Process storage path: if relative, save in logs/optuna/
-    if args.storage is not None and not args.storage.startswith('sqlite:////'):
-        # Extract database filename from storage URL
-        if args.storage.startswith('sqlite:///'):
-            db_filename = args.storage.replace('sqlite:///', '')
-        else:
-            db_filename = args.storage
-
-        # If not absolute path, save in logs/optuna/
-        if not db_filename.startswith('/'):
-            import os
-            os.makedirs('./logs/optuna', exist_ok=True)
-            args.storage = f"sqlite:///./logs/optuna/{db_filename}"
-            print(f"Database will be saved to: ./logs/optuna/{db_filename}")
+    args.storage = study_storage(args.storage)
 
     # Auto-detect direction from task_type if not specified
     if args.direction is None:
@@ -344,7 +350,7 @@ def main():
     # Create callback that runs after each trial completes
     def trial_callback(study, trial):
         """Callback function that runs after each trial completes"""
-        update_best_results(trial, study, base_config, args.study_name)
+        update_best_results(trial, study, base_config)
 
     study.optimize(
         lambda trial: objective(trial, base_config, args),
@@ -364,8 +370,7 @@ def main():
     for key, value in study.best_params.items():
         print(f"  {key}: {value}")
 
-    output_dir = f"./logs/optuna/{args.study_name}"
-    print(f"\nResults saved to: {output_dir}")
+    print(f"\nResults saved to: {base_config.optuna_dir}")
     print(f"  - best_config.json")
     print(f"  - best_checkpoint.ckpt")
     print(f"  - optimization_history.csv")

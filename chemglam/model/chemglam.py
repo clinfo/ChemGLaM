@@ -234,12 +234,8 @@ class ChemGLaM(L.LightningModule):
             self.log('val_rmse', rmse, sync_dist=True, prog_bar=True)
             results['val_rmse'] = rmse.item()
 
-        # Save to CSV
-        # optuna実行時は experiment_name に "trial_X" が含まれるため、./logs/optuna/ に保存
-        if "/trial_" in self.config.experiment_name:
-            csv_path = f"./logs/{self.config.wandb_project}/optuna/{self.config.experiment_name}/validation_results.csv"
-        else:
-            csv_path = f"./logs/{self.config.wandb_project}/{self.config.experiment_name}/validation_results.csv"
+        # Use the same run directory as the checkpoint and Optuna objective.
+        csv_path = os.path.join(self.trainer.default_root_dir, "validation_results.csv")
         os.makedirs(os.path.dirname(csv_path), exist_ok=True)
 
         df = pd.DataFrame([results])

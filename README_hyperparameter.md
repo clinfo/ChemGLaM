@@ -6,7 +6,22 @@
 
 `optimize.py`を使用して、Optunaによるハイパーパラメータ探索を実行できます。
 
-### 探索対象パラメータ
+## 実験結果の保存先
+
+このブランチでは、リポジトリのルートから実行すると、新しい結果を `logs/hyperparameter/` 以下に保存します。ローカルの保存先は設定の `experiment_name` で決まり、W&B のプロジェクト名を変更しても変わりません。
+
+| 処理 | 保存先の例 |
+|---|---|
+| 学習 | `logs/hyperparameter/davis_cv0/best_checkpoint.ckpt` |
+| 予測 | `logs/hyperparameter/davis_cv0_test_predict/prediction.csv` |
+| 大規模予測 | `logs/hyperparameter/<experiment_name>/split_0/<uniprot_id>/prediction.csv` |
+| Optuna | `logs/hyperparameter/optuna/davis_cv0/` |
+
+同じ `experiment_name` で再実行すると、この配下のチェックポイントや予測結果は更新され、検証指標は追記されます。別の実験として残すときは、実験名と予測設定の `checkpoint_path` を合わせて変更してください。大規模予測では新しい保存先に `prediction.csv` がある対象をスキップします。
+
+同梱の予測設定はこのブランチで学習したチェックポイントを参照します。既存のモデルで推論するときは、予測設定の `checkpoint_path` に元のファイルを指定できます。`predict.py` は変換用の一時ファイルを新しい出力先に作成し、読み込み後に削除します。
+
+## 探索対象パラメータ
 
 - `learning_rate`: [1e-6, 5e-6, 1e-5, 5e-5, 1e-4, 5e-4] = 6通り
 - `dropout`: [0.1, 0.2, 0.3] = 3通り
@@ -36,7 +51,7 @@ python optimize.py -c config/benchmark/davis_cv0.json -n 50 \
 ```
 
 **メリット:**
-- 全試行履歴が`davis_cv0_hpo.db`に保存される
+- 全試行履歴が`logs/hyperparameter/optuna/davis_cv0_hpo.db`に保存される
 - 同じコマンドを再実行すると、続きから探索を再開できる
 - 複数のプロセスで並列実行も可能
 
@@ -100,17 +115,18 @@ python optimize.py -c config.json -n 288 --sampler grid
 ### 各トライアルのログ
 
 ```
-./logs/optuna/davis_cv0/trial_0/
-├── best_checkpoint.ckpt      # 最良のモデルチェックポイント
-└── metrics.csv                # Epoch毎のvalidation metrics
+./logs/hyperparameter/optuna/davis_cv0/trial_0/
+└── validation_results.csv     # エポックごとの検証指標
 ```
 
 - `trial_0`, `trial_1`, ..., `trial_49` のように各試行ごとにディレクトリが作成されます
+- SQLite の保存先は `logs/hyperparameter/optuna/` 配下です。この範囲外を指す絶対パスはエラーになります。旧ディレクトリのデータベースは自動的に引き継ぎません。新しい保存先で開始した探索を再開するときは、同じデータベースと Study 名を指定してください。
 
 ### 最適化結果
 
 ```
-./logs/optuna/davis_cv0_hpo/
+./logs/hyperparameter/optuna/davis_cv0/
+├── best_checkpoint.ckpt       # 最良の試行のチェックポイント
 ├── best_config.json           # 最良のハイパーパラメータ
 └── optimization_history.csv   # 全試行の履歴
 ```
@@ -119,13 +135,13 @@ python optimize.py -c config.json -n 288 --sampler grid
 
 ```bash
 # 最良のハイパーパラメータを確認
-cat logs/optuna/davis_cv0_hpo/best_config.json
+cat logs/hyperparameter/optuna/davis_cv0/best_config.json
 
 # 全試行の履歴を確認
-cat logs/optuna/davis_cv0_hpo/optimization_history.csv
+cat logs/hyperparameter/optuna/davis_cv0/optimization_history.csv
 
 # 特定のtrialのvalidation結果を確認
-cat logs/optuna/davis_cv0/trial_0/metrics.csv
+cat logs/hyperparameter/optuna/davis_cv0/trial_0/validation_results.csv
 ```
 
 ## 実行例
@@ -174,10 +190,7 @@ python optimize.py \
 
 ### Checkpoint保存の基準
 
-各トライアル内で最良のepochを保存する基準：
-
-- **Classification**: `val_avg_auc` = `(ROC-AUC + PR-AUC) / 2` を最大化
-- **Regression**: `avg_val_loss` を最小化
+各試行では分類・回帰ともに `avg_val_loss` が最小のエポックのチェックポイントを選びます。分類の試行間の比較には、そのエポックの `val_avg_auc` を使います。
 
 ## 最適化されたパラメータでの学習
 
@@ -185,7 +198,7 @@ python optimize.py \
 
 ```bash
 # 最良のパラメータで学習
-python train.py -c logs/optuna/davis_cv0_hpo/best_config.json
+python train.py -c logs/hyperparameter/optuna/davis_cv0/best_config.json
 ```
 
 ## Tips

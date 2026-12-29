@@ -1,4 +1,18 @@
 import json
+from copy import deepcopy
+from pathlib import Path
+
+
+LOG_ROOT = Path("logs/hyperparameter")
+
+
+def output_path(*parts):
+    """Keep new experiment outputs separate from earlier runs under logs/."""
+    path = LOG_ROOT.joinpath(*parts)
+    if not path.resolve().is_relative_to(LOG_ROOT.absolute()):
+        raise ValueError(f"Output path must stay under {LOG_ROOT}: {path}")
+    return path
+
 
 class Config:
 
@@ -36,11 +50,17 @@ class Config:
         }
 
     def __init__(self, json_file):
-        self.__dict__ = self.DEFAULT_CONFIG
+        self.__dict__ = deepcopy(self.DEFAULT_CONFIG)
+        with open(json_file, encoding="utf-8") as f:
+            self.__dict__.update(json.load(f))
 
-        json_loaded = json.load(open(json_file))
-        for key, value in json_loaded.items():
-            self.__dict__[key] = value
+    @property
+    def log_dir(self):
+        return output_path(self.experiment_name)
+
+    @property
+    def optuna_dir(self):
+        return output_path("optuna", self.experiment_name)
 
     # value = config['param1'] とかで取得できるようにする
     def __getitem__(self, key):
